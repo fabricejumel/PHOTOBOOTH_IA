@@ -1,0 +1,643 @@
+import cv2
+import os
+import time
+import base64
+import subprocess
+from datetime import datetime
+import requests
+import numpy as np
+import sys
+import argparse
+import warnings
+import threading  # 🔥 Pour l'impression non bloquante
+
+# SUPPRESSION WARNINGS
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+# ---------- CONFIG ----------
+WEBUI_URL = "http://127.0.0.1:7860/sdapi/v1/img2img"
+
+PROMPT = (
+    "realistic style, ligne claire art, clean line art, cel shading, flat colors, "
+    "diverse group of futuristic visionaries, digital architects, engineers, and consultants collaborating together, "
+    "holographic smart city model, clean energy schematics, interactive data screens, and modular forum stage, "
+    "bright contemporary innovation hub, crisp black ink outlines, "
+    "accent colors in vibrant blue, emerald green, crimson red, purple, and amber orange, "
+    "dynamic inspiring composition, high clarity, sharp details"
+)
+
+NEGATIVE_PROMPT = (
+    "photorealistic, photograph, 3d render, blender, unreal engine, blurry, low quality, "
+    "sketch, messy lines, painterly, watercolor, anime, wrinkles, plain background, "
+    "deformed, extra limbs, bad hands, mutated, disfigured, dark clutter, only robots, mecha"
+)
+# 🔥 Format caméra validé WSL / V4L2
+CAMERA_WIDTH, CAMERA_HEIGHT = 1280, 720
+CAMERA_FPS = 30
+WIDTH, HEIGHT = 1280, 720
+
+# 🔥 PARAMÈTRES IA
+DENOISING_STRENGTH = 0.62
+CFG_SCALE = 7.5
+STEPS = 28
+SEED = -1
+SAMPLER_NAME = "DPM++ 2M Karras"
+
+# 🔥 LOGO TEMPLATE
+LOGO_TEMPLATE_PATH = "./logo/CPE_template_A6_paysage_small.png"
+
+# 🔥 DÉTECTION GESTE - durées requises
+GESTURE_HOLD_DURATION = 1.0  # 1 seconde pour valider un geste
+GESTURE_COOLDOWN = 0.1        # Cooldown après geste
+
+# 🔥 Écran portrait 1080x1920 divisé en 3 fenêtres
+SCREEN_WIDTH = 1080
+SCREEN_HEIGHT = 1920
+TITLEBAR_HEIGHT = 52
+
+AVAILABLE_HEIGHT = SCREEN_HEIGHT - 3 * TITLEBAR_HEIGHT
+PART_HEIGHT = AVAILABLE_HEIGHT // 3
+
+WEBCAM_HEIGHT = PART_HEIGHT
+ORIGINAL_HEIGHT = PART_HEIGHT
+STABLEDIFF_HEIGHT = PART_HEIGHT
+
+WEBCAM_WIDTH = (WEBCAM_HEIGHT * 16) // 9
+ORIGINAL_WIDTH = (ORIGINAL_HEIGHT * 16) // 9
+STABLEDIFF_WIDTH = (STABLEDIFF_HEIGHT * 16) // 9
+
+PRINTER_NAME = "HP_Color_LaserJet_5700"
+PRINTER_OPTIONS = [
+    "-o", "media=A6", "-o", "InputSlot=Tray2", "-o", "mediaType=HP-Brochure-Glossy-200g",
+    "-o", "orientation-requested=4", "-o", "fit-to-page", "-o", "print-quality=5"
+]
+
+OUT_DIR = "../result_API_1111"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# GLOBALES
+last_final_imgs = []
+last_final_paths = []
+current_original_path = None
+current_stablediff_path = None
+state = "waiting_victory"
+gesture_message = "Faites le Signe V pour demarrer"
+NO_PRINT = False
+N_IMAGES = 1
+logo_template = None
+printing = False
+webcam_click_victory = False
+
+# GESTION GESTES STABLES
+victory_start_time = None
+thumbs_start_time = None
+last_gesture_time = 0
+
+# 🔥 INITIALISATION MEDIAPIPE
+import mediapipe as mp
+if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
+    mp_hands = mp.solutions.hands.Hands(
+        static_image_mode=False,
+        max_num_hands=2,
+        min_detection_confidence=0.7
+    )
+else:
+    raise RuntimeError(
+        "MediaPipe n'a pas 'solutions.hands'. "
+        "Exécutez dans votre venv: pip install --upgrade 'mediapipe<0.10.15'"
+    )
+
+
+def open_optimized_camera(device_index):
+    cap = cv2.VideoCapture(device_index, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(device_index)
+     
+    if cap.isOpened():
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+        cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        for _ in range(3):
+            cap.read()
+    return cap
+
+
+def load_logo_template():
+    global logo_template
+    if os.path.exists(LOGO_TEMPLATE_PATH):
+        logo_template = cv2.imread(LOGO_TEMPLATE_PATH, cv2.IMREAD_UNCHANGED)
+        if logo_template is not None:
+            print(f"✓ Logo template chargé: {logo_template.shape}")
+        else:
+            print(f"⚠ Erreur chargement {LOGO_TEMPLATE_PATH}")
+    else:
+        print(f"⚠ Logo template introuvable: {LOGO_TEMPLATE_PATH}")
+
+
+def apply_logo_overlay(image):
+    global logo_template
+    if logo_template is None:
+        return image
+     
+    img_h, img_w = image.shape[:2]
+    logo_h, logo_w = logo_template.shape[:2]
+     
+    if logo_w != img_w or logo_h != img_h:
+        logo_resized = cv2.resize(logo_template, (img_w, img_h), interpolation=cv2.INTER_AREA)
+    else:
+        logo_resized = logo_template
+     
+    if logo_resized.shape[2] == 4:
+        alpha = logo_resized[:, :, 3] / 255.0
+        result = image.copy() if image.shape[2] == 3 else image[:, :, :3].copy()
+         
+        for c in range(3):
+            result[:, :, c] = (alpha * logo_resized[:, :, c] + (1 - alpha) * result[:, :, c])
+        return result
+    else:
+        return cv2.addWeighted(image, 0.7, logo_resized[:, :, :3], 0.3, 0)
+
+
+def find_first_camera():
+    print("TEST CAMERAS V4L2/MJPEG (0, 1, 2, 3)...")
+    test_order = [0, 1, 2, 3, 4]
+    for i in test_order:
+        try:
+            print(f"  Test {i}...", end=" ")
+            cap = open_optimized_camera(i)
+            if not cap.isOpened():
+                print("NON")
+                continue
+            ret, frame = cap.read()
+            cap.release()
+            if ret and frame is not None and frame.size > 0:
+                print(f"OK ({frame.shape[1]}x{frame.shape[0]})")
+                return i
+            print("no frame")
+        except Exception as e:
+            print(f"crash ({e})")
+            continue
+    print("AUCUNE CAMERA DETECTEE")
+    return None
+
+
+def img_to_b64(path):
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
+
+
+def detect_gestures(frame):
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    hands_results = mp_hands.process(rgb_frame)
+    victory_detected = False
+    thumbs_up_detected = False
+     
+    if hands_results.multi_hand_landmarks:
+        for hand_landmarks in hands_results.multi_hand_landmarks:
+            h, w = frame.shape[:2]
+            landmarks = np.array([[lm.x * w, lm.y * h] for lm in hand_landmarks.landmark])
+             
+            index_tip_y = landmarks[8][1]
+            middle_tip_y = landmarks[12][1]
+            ring_tip_y = landmarks[16][1]
+            pinky_tip_y = landmarks[20][1]
+            index_base_y = landmarks[5][1]
+            middle_base_y = landmarks[9][1]
+             
+            if (index_tip_y < index_base_y - 40 and 
+                middle_tip_y < middle_base_y - 40 and
+                ring_tip_y > landmarks[13][1] and 
+                pinky_tip_y > landmarks[17][1]):
+                victory_detected = True
+             
+            # Pouce désactivé pour l'impression (clic sur les fenêtres utilisé à la place)
+            # thumb_tip_y = landmarks[4][1]
+            # thumb_base_y = landmarks[1][1]
+            # index_tip_y_thumb = landmarks[8][1]
+            #
+            # if (thumb_tip_y < thumb_base_y - 60 and 
+            #     index_tip_y_thumb > landmarks[6][1]):
+            #     thumbs_up_detected = True
+     
+    return victory_detected, thumbs_up_detected
+
+
+def check_stable_gesture(victory_now, thumbs_now):
+    global victory_start_time, thumbs_start_time, last_gesture_time, state
+    current_time = time.time()
+     
+    if current_time - last_gesture_time < GESTURE_COOLDOWN:
+        return None, 0.0, thumbs_now, victory_now
+     
+    # Pouce désactivé pour l'impression
+    # if state == "ready_print":
+    #     if thumbs_now and victory_now:
+    #         victory_now = False
+    #
+    # if thumbs_now:
+    #     if thumbs_start_time is None:
+    #         thumbs_start_time = current_time
+    #     held_duration = current_time - thumbs_start_time
+    #     if held_duration >= GESTURE_HOLD_DURATION:
+    #         thumbs_start_time = None
+    #         victory_start_time = None
+    #         last_gesture_time = current_time
+    #         return "thumbs", held_duration, thumbs_now, victory_now
+    #     else:
+    #         victory_start_time = None
+    #         return "thumbs_holding", held_duration, thumbs_now, victory_now
+    # else:
+    #     thumbs_start_time = None
+     
+    if victory_now:
+        if victory_start_time is None:
+            victory_start_time = current_time
+        held_duration = current_time - victory_start_time
+        if held_duration >= GESTURE_HOLD_DURATION:
+            victory_start_time = None
+            thumbs_start_time = None
+            last_gesture_time = current_time
+            return "victory", held_duration, thumbs_now, victory_now
+        else:
+            return "victory_holding", held_duration, thumbs_now, victory_now
+    else:
+        victory_start_time = None
+     
+    return None, 0.0, thumbs_now, victory_now
+
+
+def draw_gesture_circle(frame, x, y, color, size=35):
+    cv2.circle(frame, (x, y), size, color, 6)
+
+
+def draw_progress_bar(frame, x, y, w, h, progress):
+    cv2.rectangle(frame, (x, y), (x + w, y + h), (100, 100, 100), -1)
+    filled_w = int(w * min(1.0, max(0.0, progress)))
+    cv2.rectangle(frame, (x, y), (x + filled_w, y + h), (0, 255, 0), -1)
+    cv2.rectangle(frame, (x, y), (x + w, y + h), (255, 255, 255), 2)
+
+
+def draw_gesture_overlay(frame, w, h, gesture_status, gesture_progress, thumbs_detected, victory_detected):
+    global state, gesture_message, NO_PRINT, N_IMAGES, printing
+    overlay = frame.copy()
+     
+    if state == "waiting_victory":
+        cv2.rectangle(overlay, (0, 0), (w, h // 3), (150, 100, 0), -1)
+        cv2.addWeighted(overlay, 0.3, frame, 0.7, 0, frame)
+        cv2.putText(frame, gesture_message, (30, 50), cv2.FONT_HERSHEY_DUPLEX, 1.0, (255, 255, 255), 3)
+        cv2.putText(frame, "MAINTENIR SIGNE V", (w // 2 - 220, h - 50), cv2.FONT_HERSHEY_DUPLEX, 1.3, (255, 255, 255), 3)
+        if victory_detected:
+            cv2.putText(frame, "V", (w - 170, 95), cv2.FONT_HERSHEY_DUPLEX, 1.5, (255, 255, 255), 3)
+        if gesture_status == "victory_holding":
+            draw_gesture_circle(frame, w - 100, 80, (255, 255, 0))
+            progress = gesture_progress / GESTURE_HOLD_DURATION
+            draw_progress_bar(frame, w - 200, 120, 180, 30, progress)
+            cv2.putText(frame, f"{gesture_progress:.1f}s", (w - 80, 170), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+        if NO_PRINT:
+            cv2.putText(frame, f"[NO_PRINT x{N_IMAGES}]", (15, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+     
+    elif state == "ready_print":
+        cv2.rectangle(overlay, (0, 0), (w, h // 3), (150, 100, 0), -1)
+        cv2.addWeighted(overlay, 0.3, frame, 0.7, 0, frame)
+         
+        if printing:
+            cv2.putText(frame, "IMPRESSION EN COURS", (30, 60), cv2.FONT_HERSHEY_DUPLEX, 1.2, (255, 165, 0), 3)
+            cv2.putText(frame, "Attendez...", (30, 110), cv2.FONT_HERSHEY_DUPLEX, 1.0, (255, 255, 255), 2)
+        else:
+            cv2.putText(frame, "IMAGE PRETE !", (30, 55), cv2.FONT_HERSHEY_DUPLEX, 1.2, (255, 255, 255), 3)
+            cv2.putText(frame, "CLIC PHOTO = IMPRIMER", (30, 95), cv2.FONT_HERSHEY_DUPLEX, 1.1, (255, 255, 255), 2)
+            cv2.putText(frame, "SIGNE V = RELANCER LA DEMO", (30, 130), cv2.FONT_HERSHEY_DUPLEX, 1.0, (255, 255, 255), 2)
+             
+            # Pouce désactivé pour l'impression
+            # if thumbs_detected:
+            #     cv2.putText(frame, "POUCE", (w - 220, 175), cv2.FONT_HERSHEY_DUPLEX, 1.3, (255, 255, 255), 3)
+            if victory_detected:
+                cv2.putText(frame, "V", (w - 170, 95), cv2.FONT_HERSHEY_DUPLEX, 1.5, (255, 255, 255), 3)
+             
+            # Pouce désactivé pour l'impression
+            # if gesture_status == "thumbs_holding":
+            #     draw_gesture_circle(frame, w - 100, 160, (255, 255, 0))
+            #     progress = gesture_progress / GESTURE_HOLD_DURATION
+            #     draw_progress_bar(frame, w - 250, 200, 220, 30, progress)
+            #     cv2.putText(frame, f"{gesture_progress:.1f}s", (w - 80, 250), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            if gesture_status == "victory_holding":
+                draw_gesture_circle(frame, w - 100, 80, (255, 255, 0))
+                progress = gesture_progress / GESTURE_HOLD_DURATION
+                draw_progress_bar(frame, w - 200, 120, 180, 30, progress)
+                cv2.putText(frame, f"{gesture_progress:.1f}s", (w - 80, 170), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+         
+        if NO_PRINT:
+            cv2.putText(frame, "[SIMULATION]", (15, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+     
+    return frame
+
+
+# 🔥 Fonction d'impression sécurisée exécutée en arrière-plan (thread)
+def _run_print_task(img_path):
+    global NO_PRINT, printing
+    if not img_path or not os.path.exists(img_path):
+        print(f"Image introuvable pour impression: {img_path}")
+        printing = False
+        return
+
+    print(f"\nPRINTER {'SIMULATION' if NO_PRINT else 'HP'} {PRINTER_NAME}")
+    label = "WEBCAM" if "_input" in img_path else "IA"
+
+    if NO_PRINT:
+        print(f"  {label}: {os.path.basename(img_path)} OK")
+        time.sleep(0.3)
+        print("SIMULATION OK - 1 image\n")
+    else:
+        cmd = ["lp", "-d", PRINTER_NAME, "-o", "job-sheets=none", "-s"] + PRINTER_OPTIONS + [img_path]
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            status_str = 'OK' if result.returncode == 0 else 'ERREUR COMMANDE'
+        except FileNotFoundError:
+            status_str = 'ERREUR: Commande "lp" introuvable sur le système'
+        except Exception as e:
+            status_str = f'ERREUR: {e}'
+        print(f"  {label} 1/1 -> {status_str}")
+        time.sleep(0.5)
+
+    printing = False
+    print("IMPRESSION TERMINEE\n")
+
+
+def print_images(img_path):
+    """Lance l'impression d'une seule image en tâche de fond (non bloquante)"""
+    global printing
+    if printing:
+        print("IMPRESSION DEJA EN COURS")
+        return
+    printing = True
+    threading.Thread(target=_run_print_task, args=(img_path,), daemon=True).start()
+
+
+def call_api_images(frame_bgr, capture_ts):
+    global N_IMAGES, last_final_paths, current_original_path, current_stablediff_path
+    try:
+        frame_with_logo = apply_logo_overlay(frame_bgr)
+        orig_path = os.path.join(OUT_DIR, f"{capture_ts}_input.png")
+        cv2.imwrite(orig_path, frame_with_logo)
+        print(f"Original + Logo: {orig_path}")
+        last_final_paths.append(orig_path)
+        current_original_path = orig_path
+         
+        img_path = os.path.join(OUT_DIR, f"{capture_ts}_resized.png")
+        cv2.imwrite(img_path, frame_bgr)
+         
+        payload = {
+            "prompt": PROMPT,
+            "negative_prompt": NEGATIVE_PROMPT,
+            "init_images": [img_to_b64(img_path)],
+            "width": WIDTH,
+            "height": HEIGHT,
+            "denoising_strength": DENOISING_STRENGTH,
+            "seed": SEED,
+            "steps": STEPS,
+            "cfg_scale": CFG_SCALE,
+            "sampler_name": SAMPLER_NAME,
+            "batch_size": 1,
+            "n_iter": N_IMAGES,
+        }
+         
+        print(f"API -> {N_IMAGES} images (CFG={CFG_SCALE}, Denoise={DENOISING_STRENGTH})...")
+        r = requests.post(WEBUI_URL, json=payload, timeout=180)
+         
+        if r.status_code != 200:
+            print(f"API ERREUR {r.status_code}")
+            return None
+         
+        result = r.json()
+        if len(result.get("images", [])) < N_IMAGES:
+            print(f"Moins de {N_IMAGES} images renvoyées")
+            return None
+         
+        paths = []
+        for i, b64_img in enumerate(result["images"][:N_IMAGES]):
+            if "," in b64_img:
+                b64_img = b64_img.split(",", 1)[1]
+             
+            temp_path = os.path.join(OUT_DIR, f"{capture_ts}_IA{i+1}_temp.png")
+            with open(temp_path, "wb") as f:
+                f.write(base64.b64decode(b64_img))
+             
+            img = cv2.imread(temp_path)
+            img_with_logo = apply_logo_overlay(img)
+             
+            out_path = os.path.join(OUT_DIR, f"{capture_ts}_IA{i+1}.png")
+            cv2.imwrite(out_path, img_with_logo)
+            os.remove(temp_path)
+             
+            paths.append(out_path)
+            last_final_paths.append(out_path)
+            print(f"IA{i+1} + Logo: {out_path}")
+         
+        if paths:
+            current_stablediff_path = paths[-1]
+        return paths
+    except Exception as e:
+        print(f"API Exception: {e}")
+        return None
+
+
+def countdown_flash_live(cap):
+    start = time.time()
+    while time.time() - start < 4.0:
+        ret, frame = cap.read()
+        if not ret:
+            return None
+        frame = cv2.flip(frame, 1)
+         
+        display = frame.copy()
+        remaining = 4.0 - (time.time() - start)
+        blue_overlay = np.ones_like(display) * [150, 100, 0]
+        display = cv2.addWeighted(blue_overlay.astype(np.uint8), 0.4, display.astype(np.uint8), 0.6, 0)
+         
+        if remaining > 3.0:
+            text = "PREPAREZ-VOUS"
+            text_size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 2.0, 6)[0]
+            text_x = (CAMERA_WIDTH - text_size[0]) // 2
+            cv2.putText(display, text, (text_x, CAMERA_HEIGHT // 2), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 6)
+        elif remaining > 0.5:
+            count = str(max(1, int(remaining)))
+            text_size = cv2.getTextSize(count, cv2.FONT_HERSHEY_SIMPLEX, 10, 16)[0]
+            text_x = (CAMERA_WIDTH - text_size[0]) // 2
+            text_y = (CAMERA_HEIGHT + text_size[1]) // 2
+            cv2.putText(display, count, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 10, (255, 255, 255), 16)
+        else:
+            text = "PHOTO !"
+            text_size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 3.5, 8)[0]
+            text_x = (CAMERA_WIDTH - text_size[0]) // 2
+            text_y = (CAMERA_HEIGHT + text_size[1]) // 2
+            cv2.putText(display, text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 3.5, (255, 255, 255), 8)
+            cv2.imshow("Webcam", display)
+            cv2.waitKey(30)
+            return frame
+         
+        cv2.imshow("Webcam", display)
+        if cv2.waitKey(30) & 0xFF == ord('q'):
+            return None
+    return None
+
+
+def mouse_callback_webcam(event, x, y, flags, param):
+    global webcam_click_victory
+    if event == cv2.EVENT_LBUTTONDOWN:
+        webcam_click_victory = True
+
+
+def mouse_callback_original(event, x, y, flags, param):
+    if event == cv2.EVENT_LBUTTONDOWN:
+        if state == "ready_print" and not printing and current_original_path:
+            print("CLIC PHOTO ORIGINALE -> Impression lancée !")
+            print_images(current_original_path)
+
+
+def mouse_callback_stablediff(event, x, y, flags, param):
+    if event == cv2.EVENT_LBUTTONDOWN:
+        if state == "ready_print" and not printing and current_stablediff_path:
+            print("CLIC IMAGE STABLEDIFFUSION -> Impression lancée !")
+            print_images(current_stablediff_path)
+
+
+def main(device, no_print=False, n_images=1):
+    global NO_PRINT, N_IMAGES, state, gesture_message, last_final_imgs, printing, webcam_click_victory
+     
+    NO_PRINT = no_print
+    N_IMAGES = n_images
+    load_logo_template()
+     
+    if device == 'auto':
+        device_index = find_first_camera()
+        if device_index is None:
+            print("ERREUR: Aucune caméra accessible.")
+            return
+    else:
+        try:
+            device_index = int(device)
+        except ValueError:
+            device_index = device
+
+    print(f"Caméra choisie: index {device_index} (V4L2 1280x720 MJPEG)")
+    cap = open_optimized_camera(device_index)
+    if not cap.isOpened():
+        print(f"Impossible d'ouvrir la caméra {device_index}")
+        return
+
+    y_start = 0
+    webcam_x = (SCREEN_WIDTH - WEBCAM_WIDTH) // 2
+    original_x = (SCREEN_WIDTH - ORIGINAL_WIDTH) // 2
+    stablediff_x = (SCREEN_WIDTH - STABLEDIFF_WIDTH) // 2
+     
+    cv2.namedWindow("Webcam", cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+    cv2.resizeWindow("Webcam", WEBCAM_WIDTH, WEBCAM_HEIGHT)
+    cv2.moveWindow("Webcam", max(0, webcam_x), y_start)
+    cv2.setMouseCallback("Webcam", mouse_callback_webcam)
+     
+    cv2.namedWindow("Photo Originale", cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+    cv2.resizeWindow("Photo Originale", ORIGINAL_WIDTH, ORIGINAL_HEIGHT)
+    cv2.moveWindow("Photo Originale", max(0, original_x), y_start + WEBCAM_HEIGHT + TITLEBAR_HEIGHT)
+    cv2.setMouseCallback("Photo Originale", mouse_callback_original)
+
+    cv2.namedWindow("Image StableDiffusion", cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+    cv2.resizeWindow("Image StableDiffusion", STABLEDIFF_WIDTH, STABLEDIFF_HEIGHT)
+    cv2.moveWindow("Image StableDiffusion", max(0, stablediff_x), y_start + WEBCAM_HEIGHT + ORIGINAL_HEIGHT + 2 * TITLEBAR_HEIGHT)
+    cv2.setMouseCallback("Image StableDiffusion", mouse_callback_stablediff)
+     
+    last_final_imgs = [None] * N_IMAGES
+    current_display_img = None
+    current_original_img = None
+
+    print("Photobooth démarré. Touche 'Q' pour quitter, 'Espace' pour forcer la photo, 'A' pour forcer le print ou Clic sur les images.")
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame = cv2.flip(frame, 1)
+         
+        victory_now, thumbs_now = detect_gestures(frame)
+        gesture_status, gesture_progress, thumbs_detected, victory_detected = check_stable_gesture(victory_now, thumbs_now)
+        key = cv2.waitKey(1) & 0xFF
+        trigger_victory = webcam_click_victory
+        webcam_click_victory = False
+         
+        if state == "waiting_victory":
+            if gesture_status == "victory" or key == 32 or trigger_victory:
+                print("SIGNE V -> COUNTDOWN")
+                state = "countdown"
+                 
+        elif state == "countdown":
+            frame_final = countdown_flash_live(cap)
+            if frame_final is not None:
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                print(f"{ts} | Génération IA...")
+                 
+                processing_frame = frame_final.copy()
+                blue_overlay = np.ones_like(processing_frame) * [150, 100, 0]
+                processing_frame = cv2.addWeighted(blue_overlay.astype(np.uint8), 0.4, processing_frame.astype(np.uint8), 0.6, 0)
+                 
+                text = "TRAITEMENT IA EN COURS..."
+                text_size = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 1.2, 3)[0]
+                text_x = (CAMERA_WIDTH - text_size[0]) // 2
+                text_y = (CAMERA_HEIGHT + text_size[1]) // 2
+                cv2.putText(processing_frame, text, (text_x, text_y), cv2.FONT_HERSHEY_DUPLEX, 1.2, (255, 255, 255), 3)
+                 
+                cv2.imshow("Webcam", processing_frame)
+                cv2.waitKey(1)
+                 
+                paths = call_api_images(frame_final, ts)
+                if paths and len(paths) == N_IMAGES:
+                    orig_path = os.path.join(OUT_DIR, f"{ts}_input.png")
+                    if os.path.exists(orig_path):
+                        current_original_img = cv2.imread(orig_path)
+                        cv2.imshow("Photo Originale", current_original_img)
+
+                    last_final_imgs = [cv2.imread(p) for p in paths]
+                    current_display_img = last_final_imgs[-1]
+                    cv2.imshow("Image StableDiffusion", current_display_img)
+                    state = "ready_print"
+                else:
+                    state = "waiting_victory"
+            else:
+                state = "waiting_victory"
+                 
+        elif state == "ready_print":
+            # Pouce désactivé pour l'impression (touche 'A' conservée sur l'image IA courante)
+            if not printing and key == ord('a') and current_stablediff_path:
+                print_images(current_stablediff_path)
+             
+            if not printing and (gesture_status == "victory" or key == 32 or trigger_victory):
+                print("SIGNE V -> NOUVELLE PHOTO")
+                state = "countdown"
+         
+        if state != "countdown":
+            display = draw_gesture_overlay(
+                frame.copy(), CAMERA_WIDTH, CAMERA_HEIGHT,
+                gesture_status, gesture_progress, thumbs_detected, victory_detected
+            )
+            cv2.imshow("Webcam", display)
+            if current_original_img is not None:
+                cv2.imshow("Photo Originale", current_original_img)
+            if current_display_img is not None:
+                cv2.imshow("Image StableDiffusion", current_display_img)
+         
+        if key == ord('q'):
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Photobooth IA")
+    parser.add_argument("--device", "-d", default='auto', help="Camera index ou 'auto'")
+    parser.add_argument("--no-print", action="store_true", help="Mode simulation sans impression")
+    parser.add_argument("--images", "-n", type=int, default=1, help="Nombre d'images IA générées")
+    args = parser.parse_args()
+     
+    main(args.device, args.no_print, args.images)
